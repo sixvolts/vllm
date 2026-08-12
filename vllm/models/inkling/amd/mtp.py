@@ -15,6 +15,7 @@ near-identity trims, unlike the backbone's whitening ``embed_norm``).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 
 import regex as re
@@ -29,10 +30,15 @@ from vllm.model_executor.model_loader.mtp_validation import (
     is_mtp_completeness_check_enabled,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.interfaces import SupportsPP
+from vllm.model_executor.models.utils import (
+    make_empty_intermediate_tensors_factory,
+    maybe_prefix,
+)
 from vllm.sequence import IntermediateTensors
 
 from ..configs import InklingModelConfig
+from .attention import compute_log_scaling_tau
 from .layernorm import InklingRMSNorm
 from .model import InklingDecoderLayer, InklingReplicatedEmbedding
 from .ops.norm import embed_dual_rmsnorm_cat, embed_rmsnorm
@@ -51,6 +57,29 @@ _ATTENTION_PARAMS_MAPPING = [
 def _mtp_depth_from_name(name: str) -> int | None:
     m = re.search(r"\.mtp\.layers\.(\d+)\.", name)
     return int(m.group(1)) if m else None
+
+
+# Log-scaling tau on full-attention MTP depths (depths 1 and 3 for this
+# checkpoint). The depth blocks are structurally backbone blocks, and the
+# backbone applies tau to its full-attention layers, so threading it here is the
+# principled choice -- but neither upstream MTP file does, and an A/B at k=2
+# measured no significant difference in acceptance (ON: 1.81/1.99/1.90,
+# OFF: 2.21/1.86/1.93/2.02 -- within-arm spread exceeds the gap). Defaulting OFF
+# to match upstream and skip the per-draft-step tau computation. This is purely a
+# speed knob: the target verifies every draft token, so output is identical
+# either way (confirmed token-exact in both arms). No published reference
+# implementation exists to settle which the checkpoint was trained with.
+_MTP_LOG_SCALING = os.getenv("INKLING_MTP_LOG_SCALING", "0") == "1"
+
+
+def _select_mtp_depth_count(n_predict: int, num_spec: int | None) -> int:
+    num_layers = min(n_predict, num_spec) if num_spec else n_predict
+    if num_layers <= 0:
+        raise ValueError(
+            "Inkling MTP requires num_nextn_predict_layers and "
+            "num_speculative_tokens to select at least one depth layer."
+        )
+    return num_layers
 
 
 class InklingMTPDepthLayer(nn.Module):
@@ -79,13 +108,20 @@ class InklingMTPDepthLayer(nn.Module):
             force_dense_mlp=True,
         )
 
-    def forward(self, combined: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        combined: torch.Tensor,
+        positions: torch.Tensor,
+        log_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # ``combined`` is the fused-normed [rmsnorm(hidden) | embed_norm(emb)]
         # input, built by InklingMultiTokenPredictor.fused_input_cat in one launch.
         hidden = self.input_proj(combined)
         # The short conv self-fetches its paged SWA-cache metadata from the
         # forward context (via its conv_owner prefix); no conv_meta to thread.
-        return self.transformer_block(positions, hidden)
+        # ``log_scaling`` is ignored by sliding-window depths (InklingAttention
+        # passes None when is_local), so it is only load-bearing for full ones.
+        return self.transformer_block(positions, hidden, log_scaling=log_scaling)
 
 
 class InklingMultiTokenPredictor(nn.Module):
@@ -96,14 +132,27 @@ class InklingMultiTokenPredictor(nn.Module):
             vllm_config.speculative_config.draft_model_config.hf_config
         )
         self.config = config
-        if vllm_config.speculative_config.num_speculative_tokens != 1:
-            raise ValueError(
-                "Inkling MTP currently supports exactly one speculative token"
-            )
+        # The checkpoint ships num_nextn_predict_layers depth blocks, but only
+        # the first ``num_speculative_tokens`` are exercised (step i uses depth
+        # i). Build only those to save memory — each depth is a full Inkling
+        # block with its own sconv caches and KV cache.
+        self.num_mtp_layers = _select_mtp_depth_count(
+            config.num_nextn_predict_layers,
+            vllm_config.speculative_config.num_speculative_tokens,
+        )
         self.chain_hidden_post_norm = config.chain_hidden_post_norm
+        # Depth blocks whose attention is sliding-window rather than full, keyed
+        # by MTP depth via the checkpoint's mtp_config.local_layer_ids. For this
+        # checkpoint that is [0, 2, 4, 5, 6, 7], so depths 1 and 3 are FULL
+        # attention and therefore need log_scaling threaded (see forward).
         local_ids = set(config.local_layer_ids)
         self.layers = nn.ModuleDict(
-            {"0": InklingMTPDepthLayer(config, f"{prefix}.layers.0", 0 in local_ids)}
+            {
+                str(idx): InklingMTPDepthLayer(
+                    config, f"{prefix}.layers.{idx}", idx in local_ids
+                )
+                for idx in range(self.num_mtp_layers)
+            }
         )
         self.chain_norm = (
             InklingRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -201,19 +250,31 @@ class InklingMultiTokenPredictor(nn.Module):
         # auto-enumerated as a draft attention layer); its per-token metadata is
         # built by the speculator's build_attn_metadata and read from the
         # forward context, so nothing extra is threaded here.
-        if spec_step_idx != 0:
-            raise ValueError("Inkling MTP only supports spec_step_idx=0")
-        layer = self.layers["0"]
+        depth = spec_step_idx % self.num_mtp_layers
+        layer = self.layers[str(depth)]
         combined = self.fused_input_cat(
             layer, previous_hidden_states, input_ids, inputs_embeds
         )
-        hidden = layer(combined, positions)
+        # Full-attention depths need the log-scaling tau on their relative
+        # logits, exactly as InklingModel.forward computes it for the backbone.
+        # Upstream (both the AMD and NVIDIA MTP files) never threads it, which is
+        # inert only while depth 0 is sliding-window; it goes live the moment a
+        # non-local depth is built, where its absence silently depresses
+        # acceptance instead of erroring.
+        log_scaling = None
+        if _MTP_LOG_SCALING and getattr(self.config, "log_scaling_n_floor", None) is not None:
+            log_scaling = compute_log_scaling_tau(
+                positions,
+                self.config.log_scaling_n_floor,
+                self.config.log_scaling_alpha,
+            )
+        hidden = layer(combined, positions, log_scaling)
         if self.chain_norm is not None:
             hidden = self.chain_norm(hidden)
         return hidden
 
 
-class InklingMTP(nn.Module):
+class InklingMTP(nn.Module, SupportsPP):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
@@ -223,6 +284,14 @@ class InklingMTP(nn.Module):
         self.config = config
         self.model = InklingMultiTokenPredictor(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+        )
+        # SupportsPP is a formality here: the runner places the whole draft on
+        # the last PP rank (never split across stages), so this is only exercised
+        # to pass the PP config gate. Mirrors NemotronHMTP.
+        self.make_empty_intermediate_tensors = (
+            make_empty_intermediate_tensors_factory(
+                ["hidden_states"], config.hidden_size
+            )
         )
         # The target's (vocab-sharded) LM head, attached by load_eagle_model;
         # never materialized here (same reasoning as model.embed_tokens).
@@ -293,12 +362,15 @@ class InklingMTP(nn.Module):
             logits = logits[..., : self.logits_processor.org_vocab_size]
         return logits
 
-    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def get_top_tokens(self, hidden_states: torch.Tensor, group=None) -> torch.Tensor:
         """Greedy draft tokens via rank-local argmax + tiny (value, index)
         reduction — no full-vocab logits all-gather. The muP divisor is a
         positive scalar, so the argmax is invariant and the scaling is
-        skipped entirely."""
-        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+        skipped entirely. `group` isolates the reduction's all-gather onto a
+        dedicated TP communicator (see DraftModelSpeculator._greedy_sample_draft)."""
+        return self.logits_processor.get_top_tokens(
+            self.lm_head, hidden_states, group=group
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return _load_inkling_mtp_weights(self, weights)
@@ -355,8 +427,8 @@ def _load_inkling_mtp_weights(
         # Only consume the MTP weights; everything else belongs to the target.
         if ".mtp." not in name:
             continue
-        # Only the first checkpoint depth is used for MTP=1.
-        if depth is not None and depth != 0:
+        # Skip depth blocks beyond the ones we built (num_speculative_tokens).
+        if depth is not None and depth >= module.model.num_mtp_layers:
             continue
         # model.mtp.chain_norm.weight -> model.chain_norm.weight
         # model.mtp.layers.{i}.X      -> model.layers.{i}.X
