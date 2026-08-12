@@ -29,7 +29,7 @@ baseline:
 Prefill rises with prompt length: 990 tok/s at 512, 1,575 at 3.5k, 1,786 at 14k.
 Aggregate at 4 concurrent streams: 41.2 tok/s.
 
-Context: **65,536**, with a 161,509-token KV pool (2.46x concurrency), so two
+Context: **65,536**, with a 139,457-token KV pool (2.13x concurrency), so two
 full-length requests fit at once. Validated by cold prefills of distinct
 prompts with a planted fact, at concurrency 2: 4/4 at 60.8k tokens, and 6/6 at
 30.4k with the 32,768 configuration ~93% subscribed. Exact recall throughout,
@@ -53,7 +53,7 @@ to the repository root.
 Benchmarks in `gfx908-inkling/bench/` (`bench_conc.py` for throughput,
 `gsm8k_strict.py` for quality) expect the server on `127.0.0.1:8000`.
 
-Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.90 MAX_MODEL_LEN=65536
+Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.88 MAX_MODEL_LEN=65536
 MAX_NUM_BATCHED=1024 CUDAGRAPH_SIZES="1 2 4"`. `MAX_NUM_BATCHED` is the
 context knob, not a throughput knob — see "What caps context" below. Every variable is baked into the `docker run` argv as
 `-e VAR="${VAR:-default}"` because a bare `-e VAR` does not survive `sudo`'s
@@ -164,9 +164,11 @@ also the only code that ever passes `spec_step_idx > 0`.
   distinct-expert count as the cause; the mechanism is unidentified.
 - **The sconv state still dominates the KV pool** (~80% of a request's
   reservation after the fixes below). See "What caps context".
-- One unexplained `GPU Hang` on a single node during a cold ~20k-token prefill,
-  not reproduced in 20 subsequent long-context requests including full-pool
-  saturation at 30.4k x 2. Logged here rather than explained.
+- Short interactive requests degrade badly when long-prompt traffic is
+  concurrent: in the soak, 128 tokens took 76s wall while two other workers
+  were prefilling. Aggregate throughput is fine; interactive latency is not.
+  This is the same effect as the concurrency result above, seen from the
+  latency side.
 - Each container start recompiles the HIP extensions (~6 min) because
   `pip install -e` builds into `/tmp` with no persistent ccache.
 
@@ -217,6 +219,47 @@ manager that reserves per request rather than per position, and it interacts
 with speculative decoding, where the current position-addressed cache is what
 makes rejected draft tokens self-correcting (they are simply overwritten at the
 same absolute positions).
+
+## Production configuration
+
+**`gpu_memory_utilization` does not mean what it says under PP.** A rank's KV
+bytes are `group_size` tensors of `page_size * num_blocks`, and while
+`num_blocks` is equalized across ranks, `group_size` is a per-rank max over that
+rank's share of each group. The MTP drafter's KV groups live on the last PP
+stage, so that rank's max is larger and it allocates more — after its budget was
+already checked. At `0.90` the numbers looked fine in every log line vLLM
+prints, while the second hive actually sat at **10 MiB free**:
+
+| GPU_UTIL | KV pool | concurrency @64k | free VRAM, hive 2 |
+|---|---|---|---|
+| 0.90 | 161,509 | 2.46x | **10 MiB** |
+| 0.87 | 126,800 | 1.93x | 1,049 MiB |
+| **0.88** | **139,457** | **2.13x** | **669 MiB** |
+
+`0.88` is the default: two full-length requests still fit, with 67x the
+headroom. This matters because the allocations that are *not* served by the
+caching allocator — RCCL buffers, `hipModuleLoad` for a JIT-compiled Triton
+kernel — come out of what is left. The single `GPU Hang` we saw was on the card
+that measured with the least free memory, during the first cold long prefill,
+which is exactly when a new kernel shape gets JITed. One data point, not a
+proof, but the mechanism fits and the fix is nearly free.
+
+The per-rank figures are not in any vLLM log; read them with
+`bench/gpu_watch.sh` or `rocm-smi`, and treat "available KV cache memory" as a
+first-rank-only number.
+
+**Soak:** 100 requests over 30 minutes at concurrency 3 (short + medium + cold
+long-context, distinct prompts), 0 failures. `bench/soak.py`.
+
+**Supervision:** `inkling.service` (systemd, not installed by default) and
+`healthcheck.sh`, which probes `/health` *and* a real one-token generation —
+a wedged GPU leaves the HTTP layer answering while every forward hangs.
+
+**Restart cost:** a cold start is ~8 minutes, of which ~205s is the container
+reprovisioning torch/quark/stubs on every run. `Dockerfile` bakes that into an
+image; `m1-setup.sh` detects it and skips, and `M1_IMAGE=` selects it. Mounting
+`/root/.cache/torch_extensions` keeps the quark C++ extension build (~85s)
+across restarts.
 
 ## Diagnostic scaffolding
 

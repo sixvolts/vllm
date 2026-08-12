@@ -1,0 +1,32 @@
+# Supervised Inkling server. NOT installed by default -- to enable:
+#   sudo cp gfx908-inkling/inkling.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now inkling
+#
+# m1-run.sh uses `docker run --rm`, so a crashed container leaves nothing behind
+# but a stale name if it died mid-teardown; ExecStartPre clears that. Restart is
+# deliberately slow (60s) because the failure mode worth guarding against here
+# is a GPU hang, and hammering restarts at a wedged GPU makes the box harder to
+# recover, not easier.
+[Unit]
+Description=Inkling-Small on 8x MI100 (vLLM, TP4/PP2)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/sixvolts
+ExecStartPre=-/usr/bin/docker rm -f m1-inkling
+ExecStart=/home/sixvolts/m1-run.sh
+ExecStop=/usr/bin/docker stop -t 30 m1-inkling
+Restart=on-failure
+RestartSec=60
+# A cold start is ~8 minutes (or ~3 with the prebuilt image); do not let systemd
+# decide it failed to come up before the model has even loaded.
+TimeoutStartSec=1800
+TimeoutStopSec=60
+StartLimitBurst=3
+StartLimitIntervalSec=3600
+
+[Install]
+WantedBy=multi-user.target

@@ -134,6 +134,16 @@ def report(args, mml, mnbt) -> None:
     kvc = configs[0]
 
     print(f"pool: {kvc.num_blocks:,} blocks")
+    # Per-PP-rank allocated bytes. These are NOT equal: kv_cache_tensors is
+    # `group_size` tensors of page_size*num_blocks, and group_size is a per-rank
+    # max over that rank's share of each group. The drafter's KV groups live on
+    # the last PP stage, which inflates its max -- so the last rank allocates
+    # more KV than gpu_memory_utilization budgeted for it.
+    for r, cfg_r in enumerate(configs):
+        tot = sum(t.size for t in cfg_r.kv_cache_tensors)
+        gs = max((len(g.layer_names) for g in cfg_r.kv_cache_groups), default=0)
+        print(f"  PP rank {r}: {len(cfg_r.kv_cache_tensors)} tensors, "
+              f"group_size={gs}, KV={tot / 2**30:.2f} GiB")
     total = 0
     rows = []
     for g in kvc.kv_cache_groups:

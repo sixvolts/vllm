@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # M1: Inkling-Small-MXFP4 on gfx908 via vLLM v0.26, TP4/PP2 (TP in-hive, PP cross-hive), emulation MoE.
 set -u
+# Override with a prebuilt image (gfx908-inkling/Dockerfile) to skip reprovisioning.
+M1_IMAGE="${M1_IMAGE:-btbtyler09/vllm-rocm-gfx908:latest}"
 DEVS="--device=/dev/kfd"; for r in /dev/dri/renderD12[89] /dev/dri/renderD13[0-5]; do DEVS="$DEVS --device=$r"; done
 sudo docker run --rm --name m1-inkling --network=host --group-add=video --ipc=host --shm-size=64g \
   --cap-add=SYS_PTRACE --security-opt seccomp=unconfined $DEVS \
@@ -11,6 +13,7 @@ sudo docker run --rm --name m1-inkling --network=host --group-add=video --ipc=ho
   -v /home/sixvolts/m1-serve.sh:/m1-serve.sh:ro \
   -v /home/sixvolts/vllm-traces:/traces \
   -v /home/sixvolts/triton-cache:/root/.triton \
+  -v /home/sixvolts/torch-ext-cache:/root/.cache/torch_extensions \
   -v /usr/lib/x86_64-linux-gnu/libgcc_s.so.1:/hostlibgcc/libgcc_s.so.1:ro \
   -e LD_PRELOAD=/hostlibgcc/libgcc_s.so.1 \
   -e AMD_SERIALIZE_KERNEL="${AMD_SERIALIZE_KERNEL:-0}" \
@@ -23,10 +26,10 @@ sudo docker run --rm --name m1-inkling --network=host --group-add=video --ipc=ho
   -e INKLING_NO_SCONV_COMM="${INKLING_NO_SCONV_COMM:-0}" \
   -e MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}" \
   -e MAX_NUM_BATCHED="${MAX_NUM_BATCHED:-1024}" \
-  -e GPU_UTIL="${GPU_UTIL:-0.90}" \
+  -e GPU_UTIL="${GPU_UTIL:-0.88}" \
   -e INKLING_DRAFT_BCAST="${INKLING_DRAFT_BCAST:-1}" -e INKLING_QKVR_ROWSPLIT="${INKLING_QKVR_ROWSPLIT:-0}" -e INKLING_SCONV_ROWSPLIT="${INKLING_SCONV_ROWSPLIT:-0}" -e INKLING_ATTN_ROWSPLIT="${INKLING_ATTN_ROWSPLIT:-0}" -e INKLING_DEBUG_PP="${INKLING_DEBUG_PP:-0}" -e INKLING_SKIP_SPEC_WARMUP="${INKLING_SKIP_SPEC_WARMUP:-0}" \
   -e SPEC_TOKENS="${SPEC_TOKENS:-2}" \
   -e INKLING_MTP_LOG_SCALING="${INKLING_MTP_LOG_SCALING:-0}" \
   -e CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1 2 4}" \
   -e PROFILE="${PROFILE:-0}" \
-  btbtyler09/vllm-rocm-gfx908:latest bash /m1-serve.sh
+  "$M1_IMAGE" bash /m1-serve.sh
