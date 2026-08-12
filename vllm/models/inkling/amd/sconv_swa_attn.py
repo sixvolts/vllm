@@ -3,11 +3,12 @@
 """Inkling short-conv state managed as a sliding-window KV cache.
 
 Each decoder layer owns one ``InklingConvState`` (an ``AttentionLayerBase``) that
-emits a single ``SlidingWindowSpec`` for the layer's 4 sconv streams (K, V,
-attn-output, mlp-output), packed head-major into one block:
+emits a single ``SlidingWindowSpec``. The sharded owner carries the K and V
+sconv streams packed head-major into one block; a second, TP-replicated owner
+carries the attn-output and mlp-output streams:
 
     H = num_kv_heads (per-rank), N = block_size = sconv_kernel_size,
-    D = head_dim(K) + head_dim(V) + hidden/H(attn) + hidden/H(mlp)
+    D = head_dim(K) + head_dim(V)
 
 ``D`` is TP-invariant; per rank we store ``H/TP`` heads of width ``D``. The conv
 reads/writes this cache out-of-band via a custom backend; the (smaller) conv page
@@ -37,7 +38,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, SlidingWindow
 from .ops.sconv import sconv_seq_metadata
 
 # Stream order within the per-head packed D (== contiguous sub-ranges).
-_K, _V, _ATTN, _MLP = 0, 1, 2, 3
+_K, _V = 0, 1
 # Stream indices for the replicated (full-H, TP-replicated) attn/mlp owner,
 # which packs only the attn-output and mlp-output streams.
 _ATTN_R, _MLP_R = 0, 1
@@ -192,17 +193,17 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             # are hidden-sharded: each rank owns its H/tp chunk (the sublayer
             # outputs are reduce-scattered / all-gathered around the conv).
             self.num_kv_heads = num_kv_heads // tp_size
-            # Packed per-head width: K + V + attn-output chunk + mlp-output
-            # chunk, padded to a power of two so every layer's conv page is the
-            # same size and an exact multiple of the attention page (the page
-            # unifier then scales attention block sizes instead of padding).
-            raw_head_size = 2 * head_dim + 2 * hidden_per_head
+            # Packed per-head width: K + V only. The attn-/mlp-output streams
+            # live on the replicated owner above, so reserving room for them
+            # here costs 8x the page for nothing: the pre-redesign layout was
+            # 2*head_dim + 2*hidden_per_head = 1280, padded to 2048, of which
+            # only the leading 256 was ever written. Kept a power of two so the
+            # page unifier can scale block sizes instead of padding.
+            raw_head_size = 2 * head_dim
             self.head_size = 1 << (raw_head_size - 1).bit_length()
             self.stream_ranges = (
                 (0, head_dim),  # _K
                 (head_dim, head_dim),  # _V
-                (2 * head_dim, hidden_per_head),  # _ATTN
-                (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
             )
         self.sliding_window = kernel_size
         self.block_size = kernel_size

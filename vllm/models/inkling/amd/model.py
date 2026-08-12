@@ -53,7 +53,7 @@ from .logits_processor import InklingLogitsProcessor
 from .mlp import InklingDenseMLP
 from .moe import InklingMoE
 from .ops.norm import add_rmsnorm, embed_rmsnorm
-from .sconv_swa_attn import _ATTN, _ATTN_R, _MLP, _MLP_R, InklingConvState
+from .sconv_swa_attn import _ATTN_R, _MLP_R, InklingConvState
 from .short_conv import InklingShortConv
 
 
