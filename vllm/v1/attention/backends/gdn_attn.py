@@ -275,15 +275,26 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
             else:
-                spec_token_masks = torch.repeat_interleave(
-                    spec_sequence_masks,
-                    query_lens,
+                # Stable partition on CPU (mask False first, then True) instead
+                # of torch.argsort(stable=True): the int64 stable path dispatches
+                # to rocprim radix_sort_keys<long>, which is unusable under HIP
+                # graph capture on gfx908. nonzero() preserves ascending index
+                # order, reproducing the exact stable partition with no GPU sort.
+                token_mask_cpu = torch.repeat_interleave(
+                    spec_sequence_masks_cpu,
+                    query_lens_cpu,
                     output_size=query_start_loc_cpu[-1].item(),
                 )
-                index = torch.argsort(spec_token_masks, stable=True)
-                num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
-                non_spec_token_indx = index[:num_non_spec_tokens]
-                spec_token_indx = index[num_non_spec_tokens:]
+                non_spec_token_indx = async_tensor_h2d(
+                    token_mask_cpu.logical_not()
+                    .nonzero(as_tuple=True)[0]
+                    .to(torch.int32),
+                    device=query_start_loc.device,
+                )
+                spec_token_indx = async_tensor_h2d(
+                    token_mask_cpu.nonzero(as_tuple=True)[0].to(torch.int32),
+                    device=query_start_loc.device,
+                )
 
                 spec_state_indices_tensor = block_table_tensor[
                     spec_sequence_masks_cpu, : self.num_spec + 1

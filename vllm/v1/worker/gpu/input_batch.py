@@ -603,7 +603,30 @@ def post_update_num_computed_tokens(
     # [num_reqs + 1]
     query_start_loc: torch.Tensor,
 ) -> None:
+    # gfx908 / ROCm 7.2: this trivial per-request scatter-add is a Triton kernel
+    # whose first hipModuleLoad DEADLOCKS in libamdhip64 when all co-located
+    # ranks load it at the same tightly-synchronized post-sample point under
+    # speculative decode (non-spec staggers them, so it never surfaces there).
+    # torch.index_add_ is numerically identical (idx_mapping is unique per req)
+    # and needs no JIT/module-load, sidestepping the driver hang entirely.
+    try:
+        from vllm.platforms.rocm import on_gfx908
+
+        _gfx908 = on_gfx908()
+    except Exception:
+        _gfx908 = False
     num_reqs = idx_mapping.shape[0]
+    if _gfx908:
+        # query_start_loc may be padded to a cudagraph batch descriptor's
+        # num_reqs, while idx_mapping is always the real request count. The
+        # kernel below launches a grid of num_reqs and so only ever reads
+        # query_start_loc[0..num_reqs]; index_add_ instead hard-requires
+        # index.numel() == source.size(0), so slice to match.
+        query_len = (
+            query_start_loc[1 : num_reqs + 1] - query_start_loc[:num_reqs]
+        ).to(num_computed_tokens.dtype)
+        num_computed_tokens.index_add_(0, idx_mapping.to(torch.long), query_len)
+        return
     _post_update_num_computed_tokens_kernel[(num_reqs,)](
         idx_mapping,
         num_computed_tokens,

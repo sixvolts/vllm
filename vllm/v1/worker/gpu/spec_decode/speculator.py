@@ -289,8 +289,11 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
     def _greedy_sample_draft(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Use the dedicated draft-reduce TP communicator (set by the runner) so
+        # the argmax all-gather can't cross-match the pipeline-recv all-gather.
+        group = getattr(self, "draft_reduce_group", None)
         if self.use_local_argmax_reduction:
-            return self.model.get_top_tokens(hidden_states)
+            return self.model.get_top_tokens(hidden_states, group=group)
         logits = self.model.compute_logits(hidden_states)
         return logits.argmax(dim=-1)
 

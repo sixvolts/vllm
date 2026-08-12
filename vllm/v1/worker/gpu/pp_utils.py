@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
+import os as _os
 from collections import deque
 from dataclasses import dataclass
 
@@ -46,7 +47,36 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
     # Exclude requests that we know are finished.
     not_finishing = np.maximum(old_computed, prefill_len) + 1 < max_seq_len
     need_sampled_mask = produces_sample & not_finishing
-    return need_sampled_mask if need_sampled_mask.any() else None
+    import os as _os
+
+    if _os.getenv("INKLING_DEBUG_PP") == "1":
+        from vllm.logger import init_logger as _il
+
+        try:
+            _r = torch.distributed.get_rank()
+        except Exception:
+            _r = -1
+        _il(__name__).info(
+            "PPDBG rank=%s produces_sample.any()=%s num_reqs=%s old_computed=%s "
+            "num_sched=%s prefill_len=%s max_seq_len=%s produces_sample=%s",
+            _r,
+            bool(produces_sample.any()),
+            input_batch.num_reqs,
+            old_computed.tolist(),
+            np.asarray(input_batch.num_scheduled_tokens).tolist(),
+            prefill_len.tolist(),
+            max_seq_len.tolist(),
+            produces_sample.tolist(),
+        )
+    # Gate whether the broadcast collective runs on the rank-invariant
+    # `produces_sample` (derived from prefill_len/num_scheduled_tokens, which
+    # agree on every PP rank), NOT on `need_sampled_mask.any()`. Under spec
+    # decode `not_finishing` reads the locally-skewed num_computed_tokens_np
+    # (optimistic on non-last rank, accepted on last rank), so gating on it can
+    # flip .any() between ranks and leave a broadcast send/recv unpaired ->
+    # PP deadlock. `not_finishing` is retained inside need_sampled_mask for
+    # per-row filtering at consume time (get_prev_sampled_outputs).
+    return need_sampled_mask if produces_sample.any() else None
 
 
 class PPHandler:
@@ -86,6 +116,108 @@ class PPHandler:
         self.broadcast_group = get_pp_group().make_sibling_device_group(
             group_desc="pp_broadcast"
         )
+        # The draft-token broadcast reuses the SAME communicator + side stream as
+        # the sampled-token broadcast (proven cudagraph-safe): a fresh sibling
+        # communicator used only during cudagraph replay faults on gfx908, and
+        # sharing also avoids a second ~16MB NCCL communicator. FIFO ordering is
+        # preserved because every spec step posts [sampled?, combined?, draft] in
+        # the same order on both ranks (the sampled pair is gated by the same
+        # deterministic mask on both ranks; draft is always posted).
+        self.draft_broadcast_group = self.broadcast_group
+        # Persistent staging buffers for the draft broadcast, allocated on first
+        # use (dtype/width come from req_states.draft_tokens). Persistent because
+        # a per-step allocation on the side stream, or handing RCCL a pointer into
+        # the speculator's own buffer, both perturb block lifetimes underneath
+        # cudagraph replay -> "page not present" on gfx908.
+        self._max_num_reqs = max_num_reqs
+        self._draft_send_buf: torch.Tensor | None = None
+        self._draft_recv_buf: torch.Tensor | None = None
+        # Scatters owed to the main stream: (event, store, idx_mapping, num_reqs).
+        # Holding idx_mapping here also keeps it alive past the step that made it.
+        self._draft_pending: list[
+            tuple[torch.cuda.Event, torch.Tensor, torch.Tensor, int]
+        ] = []
+
+    def broadcast_draft(self, draft_tokens: torch.Tensor) -> None:
+        """Last rank: publish the just-proposed draft ids to earlier ranks.
+
+        Runs on the dedicated broadcast side-stream (like the sampled-token
+        broadcast) so it does not issue a collective on the main/default stream
+        during cudagraph replay, which faults on gfx908.
+        """
+        assert self.is_last_rank
+        num_reqs, width = draft_tokens.shape
+        if self._draft_send_buf is None:
+            self._draft_send_buf = torch.empty(
+                self._max_num_reqs,
+                width,
+                dtype=draft_tokens.dtype,
+                device=self.device,
+            )
+        with torch.cuda.stream(self.broadcast_stream):
+            self.broadcast_stream.wait_stream(self.main_stream)
+            # Copy out rather than broadcasting draft_tokens directly: it is a
+            # view of the speculator's persistent buffer, which the next step's
+            # propose() overwrites in place. record_stream cannot protect a
+            # buffer that is never freed, so an in-flight broadcast could
+            # otherwise ship a mix of this step's and the next step's ids.
+            send = self._draft_send_buf[:num_reqs]
+            send.copy_(draft_tokens)
+            torch.distributed.broadcast(
+                send, src=self.last_rank, group=self.draft_broadcast_group
+            )
+
+    def receive_draft(
+        self,
+        store: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        num_reqs: int,
+        width: int,
+        dtype: torch.dtype,
+    ) -> None:
+        """Non-last rank: receive the draft ids proposed on the last rank.
+
+        Only the collective runs here, into a persistent side-stream buffer. The
+        scatter into ``store`` (req_states.draft_tokens) is deferred to
+        ``wait_draft`` so it runs on the MAIN stream — exactly the discipline
+        ``receive`` uses for the sampled tokens. Scattering here instead would
+        dereference ``idx_mapping``, a main-stream-owned per-step allocation,
+        from the side stream; under cudagraph replay the main stream races ahead,
+        recycles that block, and the scatter writes through garbage indices.
+        """
+        assert not self.is_last_rank
+        # One receive per step, drained by wait_draft at the top of the next
+        # step's prepare_inputs. A second receive before that drain would have
+        # the earlier scatter read this step's data out of the shared buffer.
+        assert not self._draft_pending, "draft receive not drained by wait_draft"
+        if self._draft_recv_buf is None:
+            self._draft_recv_buf = torch.empty(
+                self._max_num_reqs, width, dtype=dtype, device=self.device
+            )
+        with torch.cuda.stream(self.broadcast_stream):
+            self.broadcast_stream.wait_stream(self.main_stream)
+            buf = self._draft_recv_buf[:num_reqs]
+            torch.distributed.broadcast(
+                buf, src=self.last_rank, group=self.draft_broadcast_group
+            )
+            event = self.broadcast_stream.record_event()
+        self._draft_pending.append((event, store, idx_mapping, num_reqs))
+
+    def wait_draft(self) -> None:
+        """Non-last rank: complete any owed draft scatters on the main stream,
+        before the combine kernel reads req_states.draft_tokens in the next
+        step's input prep. No-op until the first receive.
+
+        Drains a list rather than a single slot so a second receive_draft before
+        a wait_draft cannot silently drop a scatter.
+        """
+        if not self._draft_pending:
+            return
+        assert self._draft_recv_buf is not None
+        pending, self._draft_pending = self._draft_pending, []
+        for event, store, idx_mapping, num_reqs in pending:
+            self.main_stream.wait_event(event)
+            store[idx_mapping] = self._draft_recv_buf[:num_reqs].to(store.dtype)
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -137,6 +269,16 @@ class PPHandler:
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
         num_reqs = input_batch.num_reqs
+        if _os.getenv("INKLING_DEBUG_PP") == "1":
+            from vllm.logger import init_logger as _il
+
+            _il(__name__).info(
+                "PPDBG RECV rank=%s expects sampled_tokens=[%s, %s] combined=[2, %s]",
+                torch.distributed.get_rank(),
+                num_reqs,
+                self.max_sample_len,
+                num_reqs,
+            )
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             sampled_tokens = torch.empty(
@@ -180,6 +322,35 @@ class PPHandler:
             return
 
         assert sampled_token_ids.dtype == torch.int64
+
+        if _os.getenv("INKLING_DEBUG_PP") == "1":
+            from vllm.logger import init_logger as _il
+
+            _il(__name__).info(
+                "PPDBG SEND rank=%s sampled_token_ids.shape=%s num_sampled.shape=%s "
+                "num_rejected.shape=%s max_sample_len=%s",
+                torch.distributed.get_rank(),
+                tuple(sampled_token_ids.shape),
+                tuple(num_sampled.shape),
+                tuple(num_rejected.shape),
+                self.max_sample_len,
+            )
+
+        # The recv side allocates a fixed [num_reqs, max_sample_len] buffer, so
+        # the broadcast element counts must match on both ranks. When the target
+        # sampled fewer than max_sample_len tokens for this step (e.g. a step
+        # with no accepted/proposed draft tokens, so sampled_token_ids is
+        # [num_reqs, 1]), right-pad with -1 -- a sentinel the consumer skips via
+        # num_sampled -- up to max_sample_len columns. Without this the sender
+        # broadcasts fewer elements than the receiver expects and the PP
+        # sampled-token broadcast deadlocks (RCCL watchdog timeout).
+        n_cols = sampled_token_ids.shape[1]
+        if n_cols < self.max_sample_len:
+            padded = sampled_token_ids.new_full(
+                (sampled_token_ids.shape[0], self.max_sample_len), -1
+            )
+            padded[:, :n_cols] = sampled_token_ids
+            sampled_token_ids = padded
 
         if current_platform.is_xpu():
             self.main_stream.synchronize()

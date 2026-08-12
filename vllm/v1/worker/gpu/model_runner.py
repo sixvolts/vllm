@@ -202,8 +202,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.use_aux_hidden_state_outputs = False
         self.num_speculative_steps = vllm_config.num_speculative_tokens
         if self.speculative_config is not None:
+            # Dedicated TP sibling communicator for the draft's argmax reduction
+            # (get_top_tokens all-gather). Isolating it from the main TP group
+            # stops RCCL from FIFO cross-matching it against the pipeline-recv
+            # all-gather under PP+spec (which deadlocks when last-stage TP ranks
+            # desync). Collective call: must run on ALL ranks, not just last-PP.
+            from vllm.distributed.parallel_state import get_tp_group
+
+            draft_reduce_group = get_tp_group().make_sibling_device_group(
+                group_desc="draft_reduce"
+            )
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(self.vllm_config, self.device)
+                self.speculator.draft_reduce_group = draft_reduce_group
 
             if self.speculative_config.method in ("eagle3", "dflash", "dspark"):
                 # Drafting may require auxiliary hidden states from target model outputs
@@ -1034,6 +1045,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             dcp_local_seq_lens = self.input_buffers.dcp_local_seq_lens[:num_reqs_padded]
 
+        # Under PP+spec, the previous step's draft ids were received into
+        # req_states.draft_tokens on the pp_handler side stream; make the main
+        # stream wait for that scatter before the combine kernel reads them.
+        if (
+            self.num_speculative_steps > 0
+            and self.pp_handler is not None
+            and not self.is_last_pp_rank
+        ):
+            self.pp_handler.wait_draft()
+
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
         logits_indices = combine_sampled_and_draft_tokens(
@@ -1319,6 +1340,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         input_ids = input_batch.input_ids
+        import os as _os_dbg
+
+        if (
+            _os_dbg.getenv("INKLING_DEBUG_PP") == "1"
+            and input_ids is not None
+            and input_ids.numel() <= 8
+        ):
+            from vllm.logger import init_logger as _il
+
+            _il(__name__).info(
+                "INPUTDBG n=%s ndraft=%s spec=%s input_ids=%s positions=%s",
+                input_ids.numel(),
+                getattr(input_batch, "num_draft_tokens", "?"),
+                getattr(input_batch, "num_spec_decode_tokens", "?"),
+                input_ids.tolist(),
+                input_batch.positions[: input_ids.numel()].tolist(),
+            )
         inputs_embeds = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
             # Run MM encoder (if needed) and get multimodal embeddings.
@@ -1476,6 +1514,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # in the immediate next step (rather than in pp_size steps).
                 self.model_state.postprocess_state(input_batch.idx_mapping, 0)
 
+            import os as _os_db
+
+            if self.num_speculative_steps > 0 and _os_db.getenv(
+                "INKLING_DRAFT_BCAST", "1"
+            ) == "1":
+                # The speculator (which writes req_states.draft_tokens) runs only
+                # on the last PP rank. Receive the real draft ids it just proposed
+                # so this rank's draft slots are populated for the next verify
+                # step's input_ids; otherwise the target embeds a placeholder at
+                # each draft position and its bonus logits are garbage.
+                width = self.req_states.draft_tokens.shape[1]
+                self.pp_handler.receive_draft(
+                    self.req_states.draft_tokens,
+                    input_batch.idx_mapping,
+                    input_batch.num_reqs,
+                    width,
+                    self.req_states.draft_tokens.dtype,
+                )
+
             # Post-step KV connector related operations.
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
@@ -1528,7 +1585,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
-        if self.speculator is not None and self.speculator.supports_mm_inputs:
+        # `speculator.supports_mm_inputs` can be true on a rank whose ModelState
+        # has no encoder: MultiModuleMTPSpeculator derives it from the TARGET
+        # model config (its Inkling hack), while ModelState only builds an
+        # encoder_runner when this rank was given an encoder_cache. Under PP the
+        # encoder lives on rank 0 and the drafter on the last rank, so the two
+        # never coincide and gather_mm_embeddings would AttributeError.
+        if (
+            self.speculator is not None
+            and self.speculator.supports_mm_inputs
+            and self.model_state.supports_mm_inputs
+        ):
             # Get cached multimodal embeddings for draft forward.
             # NOTE: This is done here because postprocess updates
             # num_computed_prefill_tokens.
@@ -1577,6 +1644,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 mm_inputs=mm_inputs,
             )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            import os as _os_db
+
+            if (
+                self.pp_handler is not None
+                and _os_db.getenv("INKLING_DRAFT_BCAST", "1") == "1"
+            ):
+                # Publish the real draft ids to the earlier PP ranks so their
+                # verify-forward input_ids draft slots are correct next step.
+                self.pp_handler.broadcast_draft(draft_tokens)
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

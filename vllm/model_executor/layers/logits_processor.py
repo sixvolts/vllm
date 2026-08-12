@@ -157,6 +157,7 @@ class LogitsProcessor(PluggableLayer):
         lm_head: VocabParallelEmbedding,
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
+        group=None,
     ) -> torch.Tensor:
         """Vocab-parallel argmax without all-gathering full logits.
 
@@ -197,7 +198,15 @@ class LogitsProcessor(PluggableLayer):
             [local_max_vals.float(), global_indices.float()], dim=-1
         )
         # [batch, 2] -> [batch, 2 * tp_size]
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        if group is not None:
+            # Isolated all-gather on the dedicated draft-reduce communicator so
+            # it can't FIFO cross-match the pipeline-recv all-gather under PP.
+            local_pair = local_pair.contiguous()
+            parts = [torch.empty_like(local_pair) for _ in range(tp_size)]
+            torch.distributed.all_gather(parts, local_pair, group=group)
+            gathered = torch.cat(parts, dim=-1)
+        else:
+            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)

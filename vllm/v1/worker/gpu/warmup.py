@@ -5,6 +5,8 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
+import os
+
 import numpy as np
 import torch
 
@@ -343,6 +345,11 @@ def warmup_kernels(
 
         all_indices = list(range(num_reqs))
         use_spec_decode = num_spec_steps > 0
+        # gfx908/PP: the spec-decode warmup steps deadlock (execute/sample
+        # send-recv pairing across PP stages). Skip spec in warmup to test the
+        # runtime path (JIT moves to the first real request).
+        if os.getenv("INKLING_SKIP_SPEC_WARMUP") == "1":
+            use_spec_decode = False
 
         # Decode steps to warm, as (request indices, per-request spec flag).
         # Under spec decoding the scheduler drops requests the drafter proposed

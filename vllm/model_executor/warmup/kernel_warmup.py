@@ -97,9 +97,13 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
 
 
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
-    from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
-        minimax_m3_msa_warmup,
-    )
+    try:
+        from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
+            minimax_m3_msa_warmup,
+        )
+    except Exception:
+        # gfx908: minimax warmup pulls torchvision (stubbed); not needed for other models
+        minimax_m3_msa_warmup = None
 
     if not worker.use_v2_model_runner:
         # Pooling models do not use the generation slot-mapping path.
@@ -156,7 +160,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         max_tokens = worker.scheduler_config.max_num_batched_tokens
         deep_gemm_warmup(model, max_tokens)
 
-    minimax_m3_msa_warmup(worker)
+    if minimax_m3_msa_warmup is not None:
+        minimax_m3_msa_warmup(worker)
 
     enable_flashinfer_autotune = (
         worker.vllm_config.kernel_config.enable_flashinfer_autotune
