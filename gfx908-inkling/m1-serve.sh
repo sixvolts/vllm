@@ -31,9 +31,21 @@ if [ "${PROFILE:-0}" = "1" ]; then
   PROFILE_ARGS=(--profiler-config.profiler torch --profiler-config.torch_profiler_dir /traces)
 fi
 
+# MAX_NUM_BATCHED sets the chunked-prefill chunk. It also sets the per-request
+# conv-state reservation, which is min(sconv_kernel-1 + max_in_flight_tokens,
+# max_model_len) with max_in_flight_tokens = max_concurrent_batches * this. At
+# the 2048 default that is 6,147 token-slots per request for a 4-tap conv, and
+# it is ~95% of every request's KV reservation -- it, not attention, is what
+# caps context. Halving it halves the tax. See bench/kv_layout.py.
+BATCH_ARGS=()
+if [ -n "${MAX_NUM_BATCHED:-1024}" ]; then
+  BATCH_ARGS=(--max-num-batched-tokens "${MAX_NUM_BATCHED:-1024}")
+fi
+
 exec vllm serve /model --served-model-name inkling \
   --tensor-parallel-size 4 --pipeline-parallel-size 2 \
   --dtype bfloat16 --trust-remote-code \
-  --max-model-len ${MAX_MODEL_LEN:-8192} --gpu-memory-utilization ${GPU_UTIL:-0.90} \
+  --max-model-len ${MAX_MODEL_LEN:-32768} --gpu-memory-utilization ${GPU_UTIL:-0.90} \
+  "${BATCH_ARGS[@]}" \
   --attention-backend TRITON_ATTN \
   "${EAGER_ARGS[@]}" "${SPEC_ARGS[@]}" "${PROFILE_ARGS[@]}"

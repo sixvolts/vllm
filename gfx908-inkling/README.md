@@ -12,8 +12,8 @@ gfx908/gfx90a (MI100/MI200) anywhere.
 
 ## Results
 
-8x MI100 32GB, TP=4 within each 4-GPU xGMI hive, PP=2 across hives, 8192
-context, single stream, greedy, all outputs token-exact against the no-spec
+8x MI100 32GB, TP=4 within each 4-GPU xGMI hive, PP=2 across hives, **32,768
+context**, single stream, greedy, all outputs token-exact against the no-spec
 baseline:
 
 | config | decode |
@@ -26,11 +26,17 @@ baseline:
 | MTP k=2 chained, eager | 25.22 |
 | **MTP k=2 chained, cudagraphs** | **26.00** |
 
-Prefill 900-914 tok/s. Aggregate at 4 concurrent streams: 41.2 tok/s.
+Prefill rises with prompt length: 990 tok/s at 512, 1,575 at 3.5k, 1,786 at 14k.
+Aggregate at 4 concurrent streams: 41.2 tok/s.
 
-Quality: **GSM8K 96.0% ± 2.0%** (n=100, chat, explicit answer contract). Of the
-4 misses, one was a token-budget truncation and one answered the exact fraction
-`400/11` where the gold answer rounds — true accuracy ~97-98%.
+Context: **32,768**, with an 87,986-token KV pool (2.69x concurrency), so two
+full-length requests fit at once. 6/6 cold 30.4k-token prompts at concurrency 2
+recalled a planted fact exactly, with the pool ~93% subscribed.
+
+Quality: **GSM8K 98.0% ± 1.4%** (n=100, chat, explicit answer contract),
+statistically unchanged across the 8k and 32k configurations (96.0 / 97.0 /
+98.0 over three runs, SE ~1.5%). Misses are dominated by token-budget
+truncation and by exact fractions where the gold answer rounds.
 
 Everything in this directory is deployment harness and documentation — the vLLM
 source changes are under `vllm/` and are independent of it. Nothing here is added
@@ -45,8 +51,9 @@ to the repository root.
 Benchmarks in `gfx908-inkling/bench/` (`bench_conc.py` for throughput,
 `gsm8k_strict.py` for quality) expect the server on `127.0.0.1:8000`.
 
-Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.90 MAX_MODEL_LEN=8192
-CUDAGRAPH_SIZES="1 2 4"`. Every variable is baked into the `docker run` argv as
+Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.90 MAX_MODEL_LEN=32768
+MAX_NUM_BATCHED=1024 CUDAGRAPH_SIZES="1 2 4"`. `MAX_NUM_BATCHED` is the
+context knob, not a throughput knob — see "What caps context" below. Every variable is baked into the `docker run` argv as
 `-e VAR="${VAR:-default}"` because a bare `-e VAR` does not survive `sudo`'s
 `env_reset` — an early version of this harness silently dropped
 `ENFORCE_EAGER` for weeks, invalidating a series of "cudagraphs don't help"
@@ -153,11 +160,57 @@ also the only code that ever passes `spec_step_idx > 0`.
   per-stream latency degrades ~2.4x. The idle hive cannot be usefully recovered
   this way for single-tenant interactive use. A same-prompt control ruled out
   distinct-expert count as the cause; the mechanism is unidentified.
-- Context is capped near 8192 by conv-cache sizing: the sharded conv state still
-  reserves sub-ranges the full-dim redesign no longer writes, and the replicated
-  state is sized O(max_model_len) rather than O(kernel_window).
+- **The sconv state still dominates the KV pool** (~80% of a request's
+  reservation after the fixes below). See "What caps context".
+- One unexplained `GPU Hang` on a single node during a cold ~20k-token prefill,
+  not reproduced in 20 subsequent long-context requests including full-pool
+  saturation at 30.4k x 2. Logged here rather than explained.
 - Each container start recompiles the HIP extensions (~6 min) because
   `pip install -e` builds into `/tmp` with no persistent ccache.
+
+## What caps context
+
+Not attention — attention is 4.5% of a request's KV reservation. The model is 35
+sliding-window layers (512) to 7 full-attention layers, so long context is cheap
+by design. What is expensive is the short-conv state, and the reason is a sizing
+rule rather than a data volume:
+
+    SlidingWindowSpec reserves min(window - 1 + max_in_flight_tokens, max_model_len)
+    max_in_flight_tokens = max_concurrent_batches * max_num_batched_tokens
+
+Each layer owns two sconv state caches, and each is a `SlidingWindowSpec` with a
+window of 4 — the conv kernel width. With the default 2048-token prefill chunk
+and 3 concurrent batches (PP=2 plus async scheduling), every request reserves
+6,147 token-slots of conv state per layer to hold 3 taps. At 8192 context that
+was 95% of the reservation and pinned concurrency at 1.01x; 32k would not start
+at all.
+
+`bench/kv_layout.py` reports the whole layout offline — no GPUs, no model load,
+~40s — and reproduces the server's own numbers to within 0.3%. Use it before
+changing anything here.
+
+Two fixes are in this tree, both measured at 32,768 context:
+
+| | KV pool | concurrency |
+|---|---|---|
+| 2048 chunk | would not start | — |
+| 1024 chunk | 65,048 | 1.99x |
+| 1024 chunk + narrowed sharded conv page | **87,986** | **2.69x** |
+
+Halving the chunk halves the conv tax and costs nothing measurable: prefill is
+faster at every length we tested than the 914 tok/s recorded with 2048, because
+per-chunk overhead amortizes over the prompt, not over the chunk.
+
+What is left is the replicated conv owner, now ~80% of the reservation. It
+stores two streams at full hidden width, un-sharded on every TP rank — 16,384
+B/token/layer/rank against attention's 1,024 — because the full-dim redesign
+made it replicated to trade memory for a collective. Sharding it back would undo
+that trade. The structural fix is to stop reserving per-token conv state at all,
+since only `kernel_size - 1` taps per request are ever read; that needs a KV
+manager that reserves per request rather than per position, and it interacts
+with speculative decoding, where the current position-addressed cache is what
+makes rejected draft tokens self-correcting (they are simply overwritten at the
+same absolute positions).
 
 ## Diagnostic scaffolding
 
