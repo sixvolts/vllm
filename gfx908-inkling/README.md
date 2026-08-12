@@ -12,7 +12,7 @@ gfx908/gfx90a (MI100/MI200) anywhere.
 
 ## Results
 
-8x MI100 32GB, TP=4 within each 4-GPU xGMI hive, PP=2 across hives, **32,768
+8x MI100 32GB, TP=4 within each 4-GPU xGMI hive, PP=2 across hives, **65,536
 context**, single stream, greedy, all outputs token-exact against the no-spec
 baseline:
 
@@ -29,9 +29,11 @@ baseline:
 Prefill rises with prompt length: 990 tok/s at 512, 1,575 at 3.5k, 1,786 at 14k.
 Aggregate at 4 concurrent streams: 41.2 tok/s.
 
-Context: **32,768**, with an 87,986-token KV pool (2.69x concurrency), so two
-full-length requests fit at once. 6/6 cold 30.4k-token prompts at concurrency 2
-recalled a planted fact exactly, with the pool ~93% subscribed.
+Context: **65,536**, with a 161,509-token KV pool (2.46x concurrency), so two
+full-length requests fit at once. Validated by cold prefills of distinct
+prompts with a planted fact, at concurrency 2: 4/4 at 60.8k tokens, and 6/6 at
+30.4k with the 32,768 configuration ~93% subscribed. Exact recall throughout,
+decode unchanged at 27.5 tok/s.
 
 Quality: **GSM8K 98.0% ± 1.4%** (n=100, chat, explicit answer contract),
 statistically unchanged across the 8k and 32k configurations (96.0 / 97.0 /
@@ -51,7 +53,7 @@ to the repository root.
 Benchmarks in `gfx908-inkling/bench/` (`bench_conc.py` for throughput,
 `gsm8k_strict.py` for quality) expect the server on `127.0.0.1:8000`.
 
-Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.90 MAX_MODEL_LEN=32768
+Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.90 MAX_MODEL_LEN=65536
 MAX_NUM_BATCHED=1024 CUDAGRAPH_SIZES="1 2 4"`. `MAX_NUM_BATCHED` is the
 context knob, not a throughput knob — see "What caps context" below. Every variable is baked into the `docker run` argv as
 `-e VAR="${VAR:-default}"` because a bare `-e VAR` does not survive `sudo`'s
@@ -196,6 +198,10 @@ Two fixes are in this tree, both measured at 32,768 context:
 | 2048 chunk | would not start | — |
 | 1024 chunk | 65,048 | 1.99x |
 | 1024 chunk + narrowed sharded conv page | **87,986** | **2.69x** |
+
+At 65,536 the same configuration gives a 161,509-token pool at 2.46x. Both fit
+two full-length requests, so the practical ceiling is now set by how long you
+are willing to wait for a cold 60k prefill (~145s), not by memory.
 
 Halving the chunk halves the conv tax and costs nothing measurable: prefill is
 faster at every length we tested than the 914 tok/s recorded with 2048, because

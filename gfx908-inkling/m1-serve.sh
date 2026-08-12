@@ -45,7 +45,7 @@ fi
 exec vllm serve /model --served-model-name inkling \
   --tensor-parallel-size 4 --pipeline-parallel-size 2 \
   --dtype bfloat16 --trust-remote-code \
-  --max-model-len ${MAX_MODEL_LEN:-32768} --gpu-memory-utilization ${GPU_UTIL:-0.90} \
+  --max-model-len ${MAX_MODEL_LEN:-65536} --gpu-memory-utilization ${GPU_UTIL:-0.90} \
   "${BATCH_ARGS[@]}" \
   --attention-backend TRITON_ATTN \
   "${EAGER_ARGS[@]}" "${SPEC_ARGS[@]}" "${PROFILE_ARGS[@]}"
