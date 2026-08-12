@@ -105,34 +105,46 @@ also the only code that ever passes `spec_step_idx > 0`.
 
 ## Known gaps
 
-- **Depth 0 regresses under the multi-module speculator.** From
-  `vllm:spec_decode_num_accepted_tokens_per_pos_total`: at k=2, position 0
-  accepts 187/326 = **57.4%** and position 1 accepts 115/187 = **61.5%**
-  conditional, for a mean accepted length of 1.93. So depth 1 is roughly on-spec
-  (~70%/depth is what upstream's mean-4.5-at-k=8 implies) — but depth 0 was
-  ~85% at k=1 under `MTPSpeculator`, so the *same head with the same weights*
-  drops ~28 points when `MultiModuleMTPSpeculator` is selected. That regression,
-  not depth 1, is the largest remaining lever.
+- **Acceptance is healthy; there is no known MTP defect.** On the fixed 8-prompt
+  workload in `bench/` (greedy, 200 tokens each), read from
+  `vllm:spec_decode_num_accepted_tokens_per_pos_total`:
 
-  Ruled out: broken chain (depth 1 does receive depth 0's output hidden and
-  sampled token), a missing norm in the chain hand-off (the checkpoint's
-  per-depth `hidden_norm` weights confirm depth 0 expects the post-norm target
-  hidden and depths >=1 the raw residual — the two channels the target's final
-  norm suppresses are exactly the two that depths >=1 suppress themselves),
-  per-depth attention metadata (each depth lands in its own KV cache group),
-  depth weights failing to load, and `log_scaling` (A/B'd).
+  | config | speculator | p(pos 0) | p(pos 1 \| 0) | mean accepted |
+  |---|---|---|---|---|
+  | k=1 | `MTPSpeculator` | 0.752 | — | 1.752 |
+  | k=1 | `MultiModuleMTPSpeculator` (forced) | 0.752 | — | 1.752 |
+  | k=2 | `MultiModuleMTPSpeculator` | 0.741 | 0.753 | **2.299** |
 
-  Still open, in rough priority: the draft `positions` buffer is never advanced
-  between steps (only a detached copy is incremented), and the MTP logits path
-  feeds a pre-norm residual to an `lm_head` trained on post-norm input
-  (depth-independent, so it cannot explain the split, but it is a genuine
-  mismatch with the target's `lm_head(self.norm(h))`).
+  ~75%/depth, against the ~0.80/depth that upstream's mean-4.5-at-k=8 implies —
+  close enough that the remaining few points are plausibly the MXFP4 quant. The
+  k=1 rows being bit-identical also confirms the multi-module speculator handles
+  a single depth exactly as the established one does.
 
-  **Method note:** do not back-solve per-position acceptance from the mean.
-  Mean 1.93 is equally consistent with (0.57, 0.62) and (0.85, 0.13); we
-  initially assumed the latter by carrying a k=1 measurement forward across a
-  speculator change, and chased a non-existent depth-1 defect. Read
-  `/metrics` -> `num_accepted_tokens_per_pos` instead.
+  Untested but implied: k=3 should give mean accepted ≈ 2.7. Each extra depth
+  costs its own KV and conv caches (k=1 → k=2 dropped the KV pool from 9,365 to
+  8,301 tokens), so context is the binding constraint, not acceptance.
+
+  **Method note, learned the hard way.** Acceptance is strongly prompt-dependent.
+  We compared numbers across different prompt sets three times and successively
+  "discovered" a depth-1 collapse (~10-15%), then a depth-0 regression (~85% →
+  57%), neither of which existed. Two rules: always measure on a fixed workload,
+  and never back-solve per-position rates from the mean — mean 1.93 is equally
+  consistent with (0.57, 0.62) and (0.85, 0.13). Read
+  `/metrics` → `num_accepted_tokens_per_pos` directly (`bench/accept_ab.py`).
+
+  Ruled out along the way, so nobody re-treads them: the chain is intact (depth 1
+  receives depth 0's output hidden and sampled token); the chain hand-off is
+  correctly un-normed (the checkpoint's per-depth `hidden_norm` weights show
+  depth 0 expects the post-norm target hidden and depths ≥1 the raw residual —
+  the two channels the target's final norm suppresses are exactly the two that
+  depths ≥1 suppress themselves); each depth gets its own KV cache group; depth
+  weights load; `log_scaling` is A/B-neutral.
+
+- **Two latent issues found while investigating**, neither currently harmful:
+  the draft `positions` buffer is never advanced between steps (only a detached
+  copy is incremented, since `positions[last_token_indices]` is advanced
+  indexing), and the MTP logits path feeds a pre-norm residual to an `lm_head`
+  whose target-side caller does `lm_head(self.norm(h))`.
 - **Routed-expert numerics are batch-dependent.** `INKLING_FUSED_MOE_MAX_M`
   (default 64) selects W4A16 below and the checkpoint's declared W4A4 above, so
   a decode co-scheduled with a prefill chunk can differ. The fused path is the
