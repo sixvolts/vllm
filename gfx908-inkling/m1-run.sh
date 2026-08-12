@@ -14,8 +14,11 @@ sudo docker run --rm --name m1-inkling --network=host --group-add=video --ipc=ho
   -v /home/sixvolts/vllm-traces:/traces \
   -v /home/sixvolts/triton-cache:/root/.triton \
   -v /home/sixvolts/torch-ext-cache:/root/.cache/torch_extensions \
+  -v /home/sixvolts/ccache:/root/.cache/ccache \
   -v /usr/lib/x86_64-linux-gnu/libgcc_s.so.1:/hostlibgcc/libgcc_s.so.1:ro \
   -e LD_PRELOAD=/hostlibgcc/libgcc_s.so.1 \
+  -e CCACHE_DIR=/root/.cache/ccache -e CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-10G}" \
+  -e CCACHE_NOHASHDIR=1 -e CCACHE_BASEDIR=/vllm-build -e CCACHE_SLOPPINESS=locale,time_macros,include_file_ctime,include_file_mtime \
   -e AMD_SERIALIZE_KERNEL="${AMD_SERIALIZE_KERNEL:-0}" \
   -e VLLM_ROCM_USE_AITER=0 -e VLLM_USE_V1=1 \
   -e VLLM_SERVER_DEV_MODE="${VLLM_SERVER_DEV_MODE:-0}" \

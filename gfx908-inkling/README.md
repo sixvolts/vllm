@@ -255,11 +255,31 @@ long-context, distinct prompts), 0 failures. `bench/soak.py`.
 `healthcheck.sh`, which probes `/health` *and* a real one-token generation —
 a wedged GPU leaves the HTTP layer answering while every forward hangs.
 
-**Restart cost:** a cold start is ~8 minutes, of which ~205s is the container
-reprovisioning torch/quark/stubs on every run. `Dockerfile` bakes that into an
-image; `m1-setup.sh` detects it and skips, and `M1_IMAGE=` selects it. Mounting
-`/root/.cache/torch_extensions` keeps the quark C++ extension build (~85s)
-across restarts.
+**Restart cost:** ~7.7 minutes, and the obvious suspect was not the cause.
+Measured breakdown:
+
+| phase | time |
+|---|---|
+| container reprovisioning (torch/quark/stubs) | ~19s with `Dockerfile`, ~205s without |
+| `pip install -e` rebuilding the HIP extensions | ~186s |
+| weights + KV + cudagraph capture | ~265s |
+
+`Dockerfile` bakes the reprovisioning into an image, `m1-setup.sh` probes for it
+and skips, and `M1_IMAGE=` selects it — but that only bought 29s, because the
+dominant cost is the editable install recompiling the extensions. It does so
+because the cmake build dir lives in a container-local `/tmp` that does not
+survive `--rm`.
+
+ccache is installed and wired (vLLM's `setup.py` picks it up as a compiler
+launcher) with a mounted `CCACHE_DIR`, `CCACHE_NOHASHDIR`, and a relaxed
+`CCACHE_SLOPPINESS`. **It does not work**: measured 2% hits (7/344) across
+restarts. Left in place because it costs nothing and is the right mechanism,
+but do not expect it to help until someone finds what varies between runs. The
+real fix is to build the install into the image rather than rebuilding a mounted
+tree at runtime — at the cost of an image rebuild whenever the source changes.
+
+~265s of the total is loading 160 GB of weights, sizing KV, and capturing
+graphs, which is a floor, not a wart.
 
 ## Diagnostic scaffolding
 
