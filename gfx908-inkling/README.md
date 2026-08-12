@@ -1,0 +1,165 @@
+# Inkling-Small on AMD MI100 (gfx908 / CDNA1)
+
+Running [Inkling-Small](https://huggingface.co/thinkingmachines/Inkling-Small)
+(263B MoE, ~10B active) on 8x AMD MI100 with vLLM, including **chained
+multi-depth MTP speculative decoding under pipeline parallelism** — a path that,
+as far as the upstream source shows, had never executed on any hardware.
+
+vLLM's own launch post says "AMD GPUs are not yet supported for this model,
+since the new relative attention mechanism requires a dedicated kernel," and
+SGLang's AMD coverage is gfx950-only. We found no report of Inkling running on
+gfx908/gfx90a (MI100/MI200) anywhere.
+
+## Results
+
+8x MI100 32GB, TP=4 within each 4-GPU xGMI hive, PP=2 across hives, 8192
+context, single stream, greedy, all outputs token-exact against the no-spec
+baseline:
+
+| config | decode |
+|---|---|
+| no speculation (earlier baseline) | 3.30 tok/s |
+| + fused MXFP4 MoE kernel | 13.1 |
+| + full-dim sconv | 17.0 |
+| MTP k=1, eager | 22.83 |
+| MTP k=1, cudagraphs | 24.38 |
+| MTP k=2 chained, eager | 25.22 |
+| **MTP k=2 chained, cudagraphs** | **26.00** |
+
+Prefill 900-914 tok/s. Aggregate at 4 concurrent streams: 41.2 tok/s.
+
+Quality: **GSM8K 96.0% ± 2.0%** (n=100, chat, explicit answer contract). Of the
+4 misses, one was a token-budget truncation and one answered the exact fraction
+`400/11` where the gold answer rounds — true accuracy ~97-98%.
+
+Everything in this directory is deployment harness and documentation — the vLLM
+source changes are under `vllm/` and are independent of it. Nothing here is added
+to the repository root.
+
+## Reproducing
+
+```bash
+./gfx908-inkling/m1-run.sh     # defaults are the validated config above
+```
+
+Benchmarks in `gfx908-inkling/bench/` (`bench_conc.py` for throughput,
+`gsm8k_strict.py` for quality) expect the server on `127.0.0.1:8000`.
+
+Defaults: `SPEC_TOKENS=2 ENFORCE_EAGER=0 GPU_UTIL=0.90 MAX_MODEL_LEN=8192
+CUDAGRAPH_SIZES="1 2 4"`. Every variable is baked into the `docker run` argv as
+`-e VAR="${VAR:-default}"` because a bare `-e VAR` does not survive `sudo`'s
+`env_reset` — an early version of this harness silently dropped
+`ENFORCE_EAGER` for weeks, invalidating a series of "cudagraphs don't help"
+conclusions. If you add a knob, add the passthrough and verify it with
+`docker inspect`.
+
+Container: `btbtyler09/vllm-rocm-gfx908` (ROCm 7.2 / torch 2.10) over a frozen
+ROCm 6.4.3 host. Checkpoint: `EmbeddedLLM/Inkling-Small-MXFP4` — a third-party
+quark conversion. MXFP4 is **not** an official Inkling format (Thinking Machines
+ship BF16/MXFP8/NVFP4), and no public eval of it existed before the GSM8K run
+above.
+
+## What gfx908 forces
+
+- **CDNA1's smallest MFMA tile is 16x16x16, and `tl.dot` at M<16 silently
+  miscomputes** rather than erroring. Every matmul on the decode path must pad
+  to M>=16. This produced coherent-but-subtly-wrong output that took a long time
+  to attribute.
+- **No FP4/FP8 hardware.** MXFP4 weights must be dequantized before any MFMA, so
+  the win comes from dequantizing only the ~6 active experts in-register rather
+  than materializing bf16 for all 256.
+- **Cross-hive tensor parallelism collapses the xGMI fabric** under load (died in
+  70s). TP stays within a hive; PP=2 is the only cross-hive traffic.
+- CK-based ops are disabled on gfx908 (CK emits gfx90a+ instructions).
+
+## Upstream bugs fixed here
+
+Several are not gfx908-specific and will bite anyone running MTP under pipeline
+parallelism. See individual commit messages for root causes.
+
+1. `load_eagle_model` skips embed sharing whenever PP>1, so the draft gets
+   `embed_tokens=None`.
+2. The sampled-token broadcast is gated on a predicate that reads spec-skewed
+   `num_computed_tokens`, so it can flip between PP ranks → unpaired collective
+   → deadlock.
+3. The draft's argmax all-gather shares the TP communicator with the pipeline
+   recv's; RCCL matches FIFO, so they can cross-match.
+4. A tiny post-update triton kernel deadlocks in `hipModuleLoad` when four
+   co-located ranks first-load it at the synchronized post-sample point.
+5. **`pp_utils` broadcasts `sampled_token_ids` unpadded while the receiver
+   allocates `[num_reqs, num_spec+1]`** → NCCL count mismatch on any step with
+   no draft tokens. Live at upstream HEAD.
+6. Draft tokens exist only on the last PP rank, so earlier ranks embed a
+   placeholder at each draft position and their bonus logits are garbage —
+   coherent on rejects, corrupt on the first accept.
+7. **`MultiModuleMTPSpeculator` sets `supports_mm_inputs` from the target config,
+   but `ModelState` only builds an `encoder_runner` where an `encoder_cache` was
+   given.** Under PP the encoder is on rank 0 and the drafter on the last rank,
+   so they never coincide. Implication: **multimodal + PP + MTP has no working
+   path upstream at all.**
+
+Plus the one that made chained MTP possible: `MultiModuleMTPSpeculator` is fully
+implemented, `use_multi_module_mtp()` exists, and `model_runner` sizes buffers
+for it — but **the speculator factory has no branch constructing it**. It is
+also the only code that ever passes `spec_step_idx > 0`.
+
+## Known gaps
+
+- **Depth 0 regresses under the multi-module speculator.** From
+  `vllm:spec_decode_num_accepted_tokens_per_pos_total`: at k=2, position 0
+  accepts 187/326 = **57.4%** and position 1 accepts 115/187 = **61.5%**
+  conditional, for a mean accepted length of 1.93. So depth 1 is roughly on-spec
+  (~70%/depth is what upstream's mean-4.5-at-k=8 implies) — but depth 0 was
+  ~85% at k=1 under `MTPSpeculator`, so the *same head with the same weights*
+  drops ~28 points when `MultiModuleMTPSpeculator` is selected. That regression,
+  not depth 1, is the largest remaining lever.
+
+  Ruled out: broken chain (depth 1 does receive depth 0's output hidden and
+  sampled token), a missing norm in the chain hand-off (the checkpoint's
+  per-depth `hidden_norm` weights confirm depth 0 expects the post-norm target
+  hidden and depths >=1 the raw residual — the two channels the target's final
+  norm suppresses are exactly the two that depths >=1 suppress themselves),
+  per-depth attention metadata (each depth lands in its own KV cache group),
+  depth weights failing to load, and `log_scaling` (A/B'd).
+
+  Still open, in rough priority: the draft `positions` buffer is never advanced
+  between steps (only a detached copy is incremented), and the MTP logits path
+  feeds a pre-norm residual to an `lm_head` trained on post-norm input
+  (depth-independent, so it cannot explain the split, but it is a genuine
+  mismatch with the target's `lm_head(self.norm(h))`).
+
+  **Method note:** do not back-solve per-position acceptance from the mean.
+  Mean 1.93 is equally consistent with (0.57, 0.62) and (0.85, 0.13); we
+  initially assumed the latter by carrying a k=1 measurement forward across a
+  speculator change, and chased a non-existent depth-1 defect. Read
+  `/metrics` -> `num_accepted_tokens_per_pos` instead.
+- **Routed-expert numerics are batch-dependent.** `INKLING_FUSED_MOE_MAX_M`
+  (default 64) selects W4A16 below and the checkpoint's declared W4A4 above, so
+  a decode co-scheduled with a prefill chunk can differ. The fused path is the
+  higher-fidelity side; fusing at all M would cost ~2x prefill.
+- **Concurrency barely helps.** 1.02x aggregate at 2 streams, 1.69x at 4, while
+  per-stream latency degrades ~2.4x. The idle hive cannot be usefully recovered
+  this way for single-tenant interactive use. A same-prompt control ruled out
+  distinct-expert count as the cause; the mechanism is unidentified.
+- Context is capped near 8192 by conv-cache sizing: the sharded conv state still
+  reserves sub-ranges the full-dim redesign no longer writes, and the replicated
+  state is sized O(max_model_len) rather than O(kernel_window).
+- Each container start recompiles the HIP extensions (~6 min) because
+  `pip install -e` builds into `/tmp` with no persistent ccache.
+
+## Diagnostic scaffolding
+
+`INKLING_ATTN_ROWSPLIT`, `INKLING_SCONV_ROWSPLIT`, `INKLING_QKVR_ROWSPLIT` and
+`INKLING_DEBUG_PP` are kept deliberately (env-gated, default off). They reroute
+a kernel to process query positions sequentially so a suspect op can be isolated
+from the rest of the step; they are how the PP draft-token bug was localized
+after four kernel rewrites came back byte-identical. If you are debugging novel
+kernels on CDNA1, they are more useful than they look.
+
+## Measuring
+
+`INKLING_PROFILE=1` enables per-sublayer timing. Note that vLLM's GSM8K harness
+scores with `numbers[-1]`, which badly mis-grades a verbose reasoning model
+(`"$16.00"` → 0, `"45 miles ... those 4 hours"` → 4); it reported 62.5% where
+the model had in fact answered every question correctly. Use an explicit
+terminal-answer contract and inspect failures before believing any aggregate.
