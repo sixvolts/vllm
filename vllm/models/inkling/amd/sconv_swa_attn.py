@@ -38,6 +38,9 @@ from .ops.sconv import sconv_seq_metadata
 
 # Stream order within the per-head packed D (== contiguous sub-ranges).
 _K, _V, _ATTN, _MLP = 0, 1, 2, 3
+# Stream indices for the replicated (full-H, TP-replicated) attn/mlp owner,
+# which packs only the attn-output and mlp-output streams.
+_ATTN_R, _MLP_R = 0, 1
 
 
 @dataclass
@@ -155,6 +158,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         hidden_size: int,
         kernel_size: int,
         prefix: str,
+        replicated: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -162,35 +166,46 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         # placeholder until then. Read out-of-band by InklingShortConv.
         self.kv_cache = torch.tensor([])
         tp_size = get_tensor_model_parallel_world_size()
-        # Guardrails for the conv-state layout below; only these are exercised.
-        # tp_size <= num_kv_heads keeps >=1 whole KV head per rank (no
-        # replication/clamping), so the per-head width stays TP-invariant.
-        assert tp_size <= num_kv_heads, (
-            f"sconv SWA cache supports tp_size <= num_kv_heads ({num_kv_heads}), "
-            f"got {tp_size}"
-        )
-        # Per-rank head count; D is TP-invariant (K/V heads and the hidden
-        # chunk both scale 1/TP together). The attn-/mlp-output sconv streams
-        # are hidden-sharded: each rank owns its H/tp chunk (the sublayer
-        # outputs are reduce-scattered / all-gathered around the conv).
-        self.num_kv_heads = num_kv_heads // tp_size
         hidden_per_head = hidden_size // num_kv_heads
-        # Packed per-head width: K + V + attn-output chunk + mlp-output chunk,
-        # padded to a power of two so every layer's conv page is the same size
-        # and an exact multiple of the attention page (the page unifier then
-        # scales attention block sizes instead of padding).
-        raw_head_size = 2 * head_dim + 2 * hidden_per_head
-        self.head_size = 1 << (raw_head_size - 1).bit_length()
+        if replicated:
+            # Full-H, TP-replicated conv state for the attn-/mlp-output streams
+            # ONLY. Not sharded by TP: every rank holds all heads, so the sconv
+            # can run on the full all-reduced delta (no reduce-scatter / all-
+            # gather around it). K/V stays on the sharded owner.
+            self.num_kv_heads = num_kv_heads
+            raw_head_size = 2 * hidden_per_head
+            self.head_size = 1 << (raw_head_size - 1).bit_length()
+            self.stream_ranges: tuple[tuple[int, int], ...] = (
+                (0, hidden_per_head),  # _ATTN_R
+                (hidden_per_head, hidden_per_head),  # _MLP_R
+            )
+        else:
+            # Guardrails for the conv-state layout below; only these are
+            # exercised. tp_size <= num_kv_heads keeps >=1 whole KV head per rank
+            # (no replication/clamping), so the per-head width stays TP-invariant.
+            assert tp_size <= num_kv_heads, (
+                f"sconv SWA cache supports tp_size <= num_kv_heads "
+                f"({num_kv_heads}), got {tp_size}"
+            )
+            # Per-rank head count; D is TP-invariant (K/V heads and the hidden
+            # chunk both scale 1/TP together). The attn-/mlp-output sconv streams
+            # are hidden-sharded: each rank owns its H/tp chunk (the sublayer
+            # outputs are reduce-scattered / all-gathered around the conv).
+            self.num_kv_heads = num_kv_heads // tp_size
+            # Packed per-head width: K + V + attn-output chunk + mlp-output
+            # chunk, padded to a power of two so every layer's conv page is the
+            # same size and an exact multiple of the attention page (the page
+            # unifier then scales attention block sizes instead of padding).
+            raw_head_size = 2 * head_dim + 2 * hidden_per_head
+            self.head_size = 1 << (raw_head_size - 1).bit_length()
+            self.stream_ranges = (
+                (0, head_dim),  # _K
+                (head_dim, head_dim),  # _V
+                (2 * head_dim, hidden_per_head),  # _ATTN
+                (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
+            )
         self.sliding_window = kernel_size
         self.block_size = kernel_size
-        # Per-head D-sub-range (offset, width) for each stream. Streams share
-        # the cache; each writes/reads its own width across all H heads.
-        self.stream_ranges: tuple[tuple[int, int], ...] = (
-            (0, head_dim),  # _K
-            (head_dim, head_dim),  # _V
-            (2 * head_dim, hidden_per_head),  # _ATTN
-            (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
-        )
         vllm_config = get_current_vllm_config()
         self._dtype = vllm_config.model_config.dtype
         assert self._dtype == torch.bfloat16, (

@@ -81,6 +81,47 @@ class InklingShortConv(nn.Module):
         x = x.contiguous()
         weight = self.weight.squeeze(1)  # (dim, W)
 
+        # gfx908 spec-verify correctness probe: process each query position
+        # sequentially (one token per request per pass) so every tap is read
+        # from the paged cache (the proven single-token path), isolating the
+        # multi-token intra+cache combination that only the extend regime hits.
+        import os as _os
+
+        if _os.getenv("INKLING_SCONV_ROWSPLIT") == "1":
+            T = x.shape[0]
+            if T > 0:
+                rows = torch.arange(T, device=x.device)
+                local = rows - m.query_start.to(torch.int64)
+                max_local = int(local.max().item())
+                if max_local >= 1:
+                    out = torch.empty_like(x)
+                    for r in range(max_local + 1):
+                        sel = (local == r).nonzero(as_tuple=True)[0]
+                        if sel.numel() == 0:
+                            continue
+                        qs_r = torch.arange(
+                            sel.numel(),
+                            device=x.device,
+                            dtype=m.query_start.dtype,
+                        )
+                        out_r = fused_sconv(
+                            x.index_select(0, sel).contiguous(),
+                            weight,
+                            cache,
+                            positions.index_select(0, sel).contiguous(),
+                            m.block_table,
+                            m.seq_idx.index_select(0, sel).contiguous(),
+                            m.slot_mapping.index_select(0, sel).contiguous(),
+                            qs_r,
+                            off_s,
+                            ws,
+                            block_size,
+                            activation=None,
+                            use_residual=True,
+                        )
+                        out.index_copy_(0, sel, out_r)
+                    return out
+
         return fused_sconv(
             x,
             weight,

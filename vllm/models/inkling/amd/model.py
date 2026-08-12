@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -52,7 +53,7 @@ from .logits_processor import InklingLogitsProcessor
 from .mlp import InklingDenseMLP
 from .moe import InklingMoE
 from .ops.norm import add_rmsnorm, embed_rmsnorm
-from .sconv_swa_attn import _ATTN, _MLP, InklingConvState
+from .sconv_swa_attn import _ATTN, _ATTN_R, _MLP, _MLP_R, InklingConvState
 from .short_conv import InklingShortConv
 
 
@@ -77,12 +78,54 @@ def _sconv_add_norm(
     eps = norm.variance_epsilon if norm is not None else 0.0
 
     # RCCL RS -> shard sconv -> AG -> fused add(+rmsnorm).
-    shard = tensor_model_parallel_reduce_scatter(delta, dim=-1)
-    shard = sconv(shard.contiguous(), positions)
-    full = tensor_model_parallel_all_gather(shard, dim=-1)
+    # delta is a full-width [T,H] per-rank PARTIAL (wo_ud / down_proj / MoE run
+    # with reduce_results=False). One all-reduce reconstructs the summed delta
+    # on every rank; the attn/mlp conv state is TP-replicated so the sconv runs
+    # full-width with no all-gather. Replaces the old RS -> shard-sconv -> AG.
+    if _os.getenv("INKLING_NO_SCONV_COMM") == "1":
+        # MEASUREMENT ONLY (numerically WRONG): skip the all-reduce so the sconv
+        # runs on the local partial; isolates the collective's cost.
+        full = sconv(delta.contiguous(), positions)
+    else:
+        full = sconv(
+            tensor_model_parallel_all_reduce(delta).contiguous(), positions
+        )
     if norm is None:
         return None, hidden + full
     return add_rmsnorm(hidden, full, norm_w, eps)
+
+
+import os as _os
+import time as _time
+
+_INK_PROF = _os.getenv("INKLING_PROFILE") == "1"
+_ink_acc: dict = {}
+_ink_calls = [0]
+
+
+def _ink_time(cat, fn):
+    if not _INK_PROF:
+        return fn()
+    torch.cuda.synchronize()
+    _t0 = _time.perf_counter()
+    r = fn()
+    torch.cuda.synchronize()
+    _ink_acc[cat] = _ink_acc.get(cat, 0.0) + (_time.perf_counter() - _t0)
+    return r
+
+
+def _ink_tick():
+    if not _INK_PROF:
+        return
+    _ink_calls[0] += 1
+    if _ink_calls[0] % 420 == 0:
+        tot = sum(_ink_acc.values()) or 1e-9
+        msg = "  ".join(
+            f"{k}={v * 1000:.0f}ms({v / tot * 100:.0f}%)"
+            for k, v in sorted(_ink_acc.items(), key=lambda x: -x[1])
+        )
+        print(f"[INK_PROF] {_ink_calls[0]} layer-calls: {msg}", flush=True)
+        _ink_acc.clear()
 
 
 class InklingDecoderLayer(nn.Module):
@@ -109,6 +152,21 @@ class InklingDecoderLayer(nn.Module):
             hidden_size=config.hidden_size,
             kernel_size=config.sconv_kernel_size,
             prefix=f"{prefix}.conv_state",
+        )
+        # Second, full-H TP-replicated conv-state owner for the attn-/mlp-output
+        # streams. Lets those sconvs run on the full all-reduced delta (one
+        # all-reduce) instead of reduce-scatter -> shard-sconv -> all-gather.
+        self.conv_state_am = InklingConvState(
+            num_kv_heads=(
+                config.swa_num_key_value_heads
+                if is_local
+                else config.num_key_value_heads
+            ),
+            head_dim=config.swa_head_dim if is_local else config.head_dim,
+            hidden_size=config.hidden_size,
+            kernel_size=config.sconv_kernel_size,
+            prefix=f"{prefix}.conv_state_am",
+            replicated=True,
         )
         self.attn_norm = InklingRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.attn = InklingAttention(
@@ -155,13 +213,22 @@ class InklingDecoderLayer(nn.Module):
         # to [T, H/tp], the sconv runs on the shard, and an all-gather
         # restores the full residual — all fused with the residual add + next
         # rmsnorm via the Lamport P2P kernels for decode-sized batches.
-        tp_size = get_tensor_model_parallel_world_size()
-        sconv_dim = config.hidden_size // tp_size
+        # Full-H (TP-replicated) attn/mlp sconv on the conv_state_am owner: the
+        # sublayer partials are summed with ONE all-reduce and the sconv runs on
+        # the full delta (no reduce-scatter / all-gather). Weight is full-width,
+        # so InklingShortConv.weight_loader skips its TP narrow automatically.
+        sconv_dim = config.hidden_size
         self.attn_sconv = InklingShortConv(
-            sconv_dim, config.sconv_kernel_size, owner=self.conv_state, stream_idx=_ATTN
+            sconv_dim,
+            config.sconv_kernel_size,
+            owner=self.conv_state_am,
+            stream_idx=_ATTN_R,
         )
         self.mlp_sconv = InklingShortConv(
-            sconv_dim, config.sconv_kernel_size, owner=self.conv_state, stream_idx=_MLP
+            sconv_dim,
+            config.sconv_kernel_size,
+            owner=self.conv_state_am,
+            stream_idx=_MLP_R,
         )
 
     def forward(
@@ -178,27 +245,39 @@ class InklingDecoderLayer(nn.Module):
         # The previous sublayer's (pre-reduce, pre-sconv) delta is folded in
         # fused with its RS/sconv/AG and this layer's pre-attention rmsnorm.
         # A None delta means the partials sit in the NVLS symm buffer.
+        _ink_tick()
         if pending is None:
             if attn_in is None:
                 # First layer; on the text path attn_norm comes fused with
                 # the embedding gather (chain_weight in embed_rmsnorm).
-                attn_in = self.attn_norm(hidden_states)
+                attn_in = _ink_time("norm", lambda: self.attn_norm(hidden_states))
         else:
-            attn_in, hidden_states = _sconv_add_norm(
-                pending[0], hidden_states, pending[1], self.attn_norm, positions
+            attn_in, hidden_states = _ink_time(
+                "sconv",
+                lambda: _sconv_add_norm(
+                    pending[0], hidden_states, pending[1], self.attn_norm, positions
+                ),
             )
-        attn_output = self.attn(positions, attn_in, log_scaling)
-        mlp_in, hidden_states = _sconv_add_norm(
-            attn_output, hidden_states, self.attn_sconv, self.mlp_norm, positions
+        attn_output = _ink_time(
+            "attn", lambda: self.attn(positions, attn_in, log_scaling)
         )
-        mlp_output = self.mlp(mlp_in)
+        mlp_in, hidden_states = _ink_time(
+            "sconv",
+            lambda: _sconv_add_norm(
+                attn_output, hidden_states, self.attn_sconv, self.mlp_norm, positions
+            ),
+        )
+        mlp_output = _ink_time("mlp", lambda: self.mlp(mlp_in))
         if defer_mlp_add:
             # Caller folds mlp_output (pre-reduce, pre-sconv) into the next
             # fused sconv+add+rmsnorm.
             return hidden_states, (mlp_output, self.mlp_sconv)
         # Standalone (MTP) tail: finish the sublayer without a norm.
-        return _sconv_add_norm(
-            mlp_output, hidden_states, self.mlp_sconv, None, positions
+        return _ink_time(
+            "sconv",
+            lambda: _sconv_add_norm(
+                mlp_output, hidden_states, self.mlp_sconv, None, positions
+            ),
         )[1]
 
 
@@ -276,6 +355,16 @@ class InklingModel(nn.Module):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if _os.getenv("INKLING_DEBUG_PP") == "1" and positions.numel() <= 8:
+            import torch.distributed as _dist
+
+            _r = _dist.get_rank() if _dist.is_initialized() else -1
+            _ids = input_ids.tolist() if input_ids is not None else None
+            from vllm.logger import init_logger as _il
+
+            _il(__name__).info(
+                "FWDDBG rank=%s pos=%s input_ids=%s", _r, positions.tolist(), _ids
+            )
         attn_in0: torch.Tensor | None = None
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -427,7 +516,20 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if (
+            _os.getenv("INKLING_DEBUG_PP") == "1"
+            and logits is not None
+            and hidden_states.shape[0] <= 8
+        ):
+            from vllm.logger import init_logger as _il
+
+            _il(__name__).info(
+                "LOGITDBG rows=%s argmax=%s",
+                hidden_states.shape[0],
+                logits.argmax(dim=-1).tolist(),
+            )
+        return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return _load_inkling_weights(self, weights, self.config)
