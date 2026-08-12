@@ -32,6 +32,7 @@ import os
 
 import torch
 
+from vllm.platforms.rocm import on_gfx908
 from vllm.triton_utils import tl, triton
 
 _MIN_BLOCK_KV = tl.constexpr(32)
@@ -53,7 +54,12 @@ def use_split_kv_decode(
     window_left: int,
 ) -> bool:
     """Select split-KV only where it outperforms the single-pass kernel."""
-    if os.getenv("INKLING_SPLIT_KV", "1") != "1":
+    # gfx908 (CDNA1): this kernel's decode tl.dot runs at M<16 and miscomputes
+    # (same MFMA-tile bug fixed in the unified kernel). Default off here until it
+    # is padded to M>=16; the single-pass kernel is correct and fast enough for
+    # the emulation path. Override with INKLING_SPLIT_KV=1 for kernel work.
+    default = "0" if on_gfx908() else "1"
+    if os.getenv("INKLING_SPLIT_KV", default) != "1":
         return False
     if max_query_len != 1:
         return False
@@ -287,10 +293,13 @@ def _split_kv_stage2(
             row_sum = row_sum * old_scale + split_scale
             row_max = next_max
 
+    # A padded batch row has cache_seqlens == 0 -> effective_len == 0 -> every
+    # split is skipped and row_sum stays 0, so acc / row_sum would store NaN.
+    # The single-pass kernel handles this via its q_block >= q_len early return.
     tl.store(
         out_ptr + pid_t * stride_o_t + pid_h * stride_o_h + off_d,
         acc / row_sum,
-        mask=d_valid,
+        mask=d_valid & (effective_len > 0),
     )
 
 

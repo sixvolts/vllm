@@ -196,6 +196,7 @@ def _embed_rmsnorm_kernel(
     eps,
     table_stride_0,
     n_cols,
+    n_rows,
     block_size_n: tl.constexpr,
     HAS_NORM: tl.constexpr,
     HAS_CHAIN: tl.constexpr,
@@ -204,6 +205,12 @@ def _embed_rmsnorm_kernel(
     offs_n = tl.arange(0, block_size_n)
     mask_n = offs_n < n_cols
     row = tl.load(ids_ptr + pid_m).to(tl.int64)
+    # Clamp into the table. InklingReplicatedEmbedding drops
+    # VocabParallelEmbedding's masked lookup, so without this an out-of-range
+    # id (e.g. an unpopulated speculative draft slot) is an unbounded gather at
+    # table_ptr + row*stride -> GPU page fault that kills every rank sharing the
+    # replicated table. Two ALU ops turn that into one wrong token.
+    row = tl.minimum(tl.maximum(row, 0), n_rows - 1)
     x = tl.load(table_ptr + row * table_stride_0 + offs_n, mask=mask_n, other=0.0)
     if HAS_NORM:
         xf = x.to(tl.float32)
@@ -258,6 +265,7 @@ def embed_rmsnorm(
             eps,
             embed_table.stride(0),
             n,
+            embed_table.shape[0],
             block_size_n,
             HAS_NORM=weight is not None,
             HAS_CHAIN=chain_weight is not None,
@@ -281,6 +289,7 @@ def _embed_dual_rmsnorm_cat_kernel(
     hidden_stride_0,
     emb_stride_0,
     n_cols,
+    emb_n_rows,
     block_size_n: tl.constexpr,
     GATHER: tl.constexpr,
     HAS_PRE_NORM: tl.constexpr,
@@ -296,6 +305,10 @@ def _embed_dual_rmsnorm_cat_kernel(
         w = tl.load(w_hidden_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
     else:
         row = tl.load(ids_ptr + pid_m).to(tl.int64) if GATHER else pid_m
+        # See _embed_rmsnorm_kernel: clamp so a bad draft id degrades to a wrong
+        # token instead of an unbounded gather / GPU page fault.
+        if GATHER:
+            row = tl.minimum(tl.maximum(row, 0), emb_n_rows - 1)
         x = tl.load(emb_ptr + row * emb_stride_0 + offs_n, mask=mask_n, other=0.0).to(
             tl.float32
         )
@@ -359,6 +372,7 @@ def embed_dual_rmsnorm_cat(
         hidden.stride(0),
         src_stride,
         n,
+        src.shape[0],
         block_size_n,
         GATHER=gather,
         HAS_PRE_NORM=pre_norm_weight is not None,

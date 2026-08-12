@@ -19,7 +19,7 @@ from vllm.models.inkling.amd.ops.rel_attention_decode import (
     inkling_rel_attention_split_kv_decode,
     use_split_kv_decode,
 )
-from vllm.platforms.rocm import on_gfx950
+from vllm.platforms.rocm import on_gfx908, on_gfx950
 from vllm.triton_utils import tl, triton
 
 
@@ -320,6 +320,52 @@ def inkling_fa4_rel_attention(
     batch = cu_seqlens_q.shape[0] - 1
     if max_kv_len is None:
         max_kv_len = key_cache.shape[0] * key_cache.shape[1]
+
+    # gfx908 correctness fallback for the spec-verify "extend" regime (q_len>1
+    # over a non-empty paged prefix): route each query row through the proven
+    # single-row decode path (one vectorized kernel launch per row over the
+    # batch). Capped at max_seqlen_q<=8 so prefill (large q_len) never hits it.
+    if (
+        on_gfx908()
+        and 1 < max_seqlen_q <= 8
+        and os.getenv("INKLING_ATTN_ROWSPLIT", "0") == "1"
+    ):
+        qsl = cu_seqlens_q
+        qlen = (qsl[1:] - qsl[:-1]).to(torch.int64)
+        prefix = cache_seqlens.to(torch.int64) - qlen
+        for r in range(max_seqlen_q):
+            sel = (qlen > r).nonzero(as_tuple=True)[0]
+            if sel.numel() == 0:
+                continue
+            flat = (qsl[:-1].to(torch.int64)[sel] + r).to(torch.int64)
+            q_r = q.index_select(0, flat).contiguous()
+            rel_r = rel_logits.index_select(0, flat).contiguous()
+            cs_r = (prefix[sel] + r + 1).to(cache_seqlens.dtype)
+            bt_r = block_table.index_select(0, sel).contiguous()
+            nsel = int(sel.numel())
+            cu_r = torch.arange(
+                0, nsel + 1, device=q.device, dtype=cu_seqlens_q.dtype
+            )
+            out_r = torch.empty_like(q_r)
+            inkling_fa4_rel_attention(
+                q_r,
+                key_cache,
+                value_cache,
+                block_table=bt_r,
+                cache_seqlens=cs_r,
+                cu_seqlens_q=cu_r,
+                max_seqlen_q=1,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                rel_extent=rel_extent,
+                rel_logits=rel_r,
+                max_kv_len=max_kv_len,
+                out=out_r,
+            )
+            out.index_copy_(0, flat, out_r.to(out.dtype))
+        return out
+
     if use_gfx950_gluon_decode(
         max_query_len=max_seqlen_q,
         page_size=key_cache.shape[1],
@@ -395,7 +441,18 @@ def inkling_fa4_rel_attention(
             max_kv_len=max_kv_len,
             out=out,
         )
-    block_q = 1 if max_seqlen_q == 1 else 4
+    # gfx908 (CDNA1) MFMA requires the tl.dot M dim >= 16. The attention tile is
+    # M = BLOCK_Q * next_pow2(gqa_group_size); decode's natural BLOCK_Q=1 gives
+    # M=4 for GQA-4 and silently miscomputes (prefill's BLOCK_Q=4 -> M=16 is fine).
+    # Pad BLOCK_Q up so M>=16; the extra query rows are masked out by q_valid.
+    if max_seqlen_q == 1:
+        min_bq = 1
+        if on_gfx908():
+            gqa_p2 = triton.next_power_of_2(gqa_group_size)
+            min_bq = max(1, -(-16 // gqa_p2))
+        block_q = int(os.getenv("INKLING_DECODE_BLOCK_Q", str(min_bq)))
+    else:
+        block_q = 4
     grid = (triton.cdiv(max_seqlen_q, block_q), num_kv_heads, batch)
     _inkling_rel_attention_kernel[grid](
         q,

@@ -244,6 +244,12 @@ class InklingAttention(nn.Module, AttentionLayerBase):
         else:
             conv_meta = attn_metadata[self.conv_owner.prefix]
             md = attn_metadata[self.prefix]
+            # _attention only writes output[:num_actual_tokens]. Under cudagraph
+            # batch padding the tail rows are uninitialized, and they still flow
+            # through wo_ud -> all_reduce -> attn_sconv, which convolves along the
+            # TOKEN axis and so can pull a NaN padding row into a live one.
+            if md.num_actual_tokens < num_tokens:
+                attn_output[md.num_actual_tokens :].zero_()
             assert isinstance(conv_meta, InklingSconvMetadata)
             fa_md = cast(FlashAttentionMetadata, md)
             assert self.kv_cache.numel() > 0
@@ -254,32 +260,86 @@ class InklingAttention(nn.Module, AttentionLayerBase):
             key_cache, value_cache = self._split_kv_cache()
             off_k, _ = self.conv_owner.stream_ranges[_K]
             off_v, _ = self.conv_owner.stream_ranges[_V]
-            q, rel_logits = fused_qkvr_prep(
-                qkvr,
-                self.k_sconv.weight.squeeze(1),
-                self.v_sconv.weight.squeeze(1),
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rel_logits_proj.proj,
-                self.q_norm.variance_epsilon,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.d_rel,
-                self.conv_owner.kv_cache,
-                key_cache,
-                value_cache,
-                positions,
-                conv_meta.block_table,
-                conv_meta.seq_idx,
-                conv_meta.slot_mapping,
-                conv_meta.query_start,
-                fa_md.slot_mapping,
-                off_k,
-                off_v,
-                self.conv_owner.cache_block_size,
-                log_scaling if not self.is_local else None,
-            )
+            ls = log_scaling if not self.is_local else None
+
+            def _run_qkvr_prep(qkvr_s, pos_s, seq_s, cslot_s, qstart_s, aslot_s, ls_s):
+                return fused_qkvr_prep(
+                    qkvr_s,
+                    self.k_sconv.weight.squeeze(1),
+                    self.v_sconv.weight.squeeze(1),
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.rel_logits_proj.proj,
+                    self.q_norm.variance_epsilon,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.d_rel,
+                    self.conv_owner.kv_cache,
+                    key_cache,
+                    value_cache,
+                    pos_s,
+                    conv_meta.block_table,
+                    seq_s,
+                    cslot_s,
+                    qstart_s,
+                    aslot_s,
+                    off_k,
+                    off_v,
+                    self.conv_owner.cache_block_size,
+                    ls_s,
+                )
+
+            import os as _os
+
+            _qp_split = _os.getenv("INKLING_QKVR_ROWSPLIT") == "1" and num_tokens > 0
+            _local = None
+            if _qp_split:
+                _rows = torch.arange(num_tokens, device=qkvr.device)
+                _local = _rows - conv_meta.query_start.to(torch.int64)
+                _qp_split = int(_local.max().item()) >= 1
+            if _qp_split:
+                # gfx908 spec-verify probe: run fused_qkvr_prep one query
+                # position at a time (proven single-token decode path) so the
+                # K/V sconv reads every earlier tap from the conv cache,
+                # isolating the fused multi-token (extend) path.
+                q = None
+                rel_logits = None
+                for _r in range(int(_local.max().item()) + 1):
+                    sel = (_local == _r).nonzero(as_tuple=True)[0]
+                    if sel.numel() == 0:
+                        continue
+                    qs_r = torch.arange(
+                        sel.numel(),
+                        device=qkvr.device,
+                        dtype=conv_meta.query_start.dtype,
+                    )
+                    q_r, rel_r = _run_qkvr_prep(
+                        qkvr.index_select(0, sel).contiguous(),
+                        positions.index_select(0, sel).contiguous(),
+                        conv_meta.seq_idx.index_select(0, sel).contiguous(),
+                        conv_meta.slot_mapping.index_select(0, sel).contiguous(),
+                        qs_r,
+                        fa_md.slot_mapping.index_select(0, sel).contiguous(),
+                        None if ls is None else ls.index_select(0, sel).contiguous(),
+                    )
+                    if q is None:
+                        q = qkvr.new_empty((num_tokens,) + tuple(q_r.shape[1:]))
+                        rel_logits = rel_r.new_empty(
+                            (num_tokens,) + tuple(rel_r.shape[1:])
+                        )
+                    q.index_copy_(0, sel, q_r.to(q.dtype))
+                    rel_logits.index_copy_(0, sel, rel_r.to(rel_logits.dtype))
+            else:
+                q, rel_logits = _run_qkvr_prep(
+                    qkvr,
+                    positions,
+                    conv_meta.seq_idx,
+                    conv_meta.slot_mapping,
+                    conv_meta.query_start,
+                    fa_md.slot_mapping,
+                    ls,
+                )
             q = q.view(num_tokens, self.num_heads, self.head_dim)
             self._attention(q, rel_logits, attn_output)
 
